@@ -645,7 +645,24 @@ private:
   {
     std::lock_guard<std::mutex> lock(m_node_mutex);
 
-    if (is_em_stop && state->emergency_state == neo_msgs2::msg::EmergencyStopState::EMFREE) {
+    // MODIFIED (Steve): a red scanner protective field cuts the motor power in hardware just
+    // like an EM stop, but the relayboard may not latch it into emergency_state. Treat either as
+    // a stop, and reactivate the motors once both have been clear for m_reactivate_delay —
+    // otherwise the drives stay off after a scanner stop until the bringup is restarted.
+    const auto now = rclcpp::Clock().now();
+    const bool stop = state->emergency_state != neo_msgs2::msg::EmergencyStopState::EMFREE ||
+      state->scanner_stop;
+    if (stop) {
+      if (!is_em_stop) {
+        RCLCPP_WARN_STREAM(this->get_logger(), "Stop: emergency_state " << state->emergency_state <<
+          ", scanner_stop " << (state->scanner_stop ? "true" : "false") << " -> motors stopped");
+      }
+      is_em_stop = true;
+      m_last_stop_time = now;
+      return;
+    }
+
+    if (is_em_stop && (now - m_last_stop_time).seconds() >= m_reactivate_delay) {
       RCLCPP_INFO_STREAM(this->get_logger(), "Reactivating motors ...");
 
       // reset states
@@ -658,9 +675,9 @@ private:
       all_motors_on();      // re-activate the motors
 
       request_status_all();   // request new status
-    }
 
-    is_em_stop = state->emergency_state != neo_msgs2::msg::EmergencyStopState::EMFREE;
+      is_em_stop = false;
+    }
   }
 
   void joy_callback(const sensor_msgs::msg::Joy::SharedPtr joy)
@@ -1544,6 +1561,8 @@ private:
   bool is_all_homed = false;
   bool is_em_stop = false;
   bool is_motor_reset = true;
+  rclcpp::Time m_last_stop_time;      // last EM stop / scanner stop message
+  double m_reactivate_delay = 1.0;    // s  clear this long before the motors are reactivated
   bool is_trajectory_timeout = false;
   bool is_stopped = true;
 
