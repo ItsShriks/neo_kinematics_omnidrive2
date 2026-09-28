@@ -152,7 +152,7 @@ public:
       std::bind(&NeoOmniDriveNode::cmd_vel_callback, this, _1));
     m_sub_joint_state =
       this->create_subscription<sensor_msgs::msg::JointState>(
-      "joint_states", 1,
+      "joint_states", 50,  // MODIFIED (Steve): was 1, wheel messages were dropped behind the arm's
       std::bind(&NeoOmniDriveNode::joint_state_callback, this, _1));
     m_sub_joy =
       this->create_subscription<sensor_msgs::msg::Joy>(
@@ -274,17 +274,26 @@ private:
       return;
     }
     // update wheels with new data
+    size_t num_wheel_joints = 0;
     for (size_t i = 0; i < num_joints; ++i) {
       for (auto & wheel : m_wheels) {
         if (joint_state->name[i] == wheel.drive_joint_name) {
           // update wheel velocity
           wheel.wheel_vel = -1 * joint_state->velocity[i] * m_wheel_radius;
+          num_wheel_joints++;
         }
         if (joint_state->name[i] == wheel.steer_joint_name) {
           // update wheel steering angle and wheel position (due to lever arm)
           wheel.set_wheel_angle(joint_state->position[i] + M_PI);
+          num_wheel_joints++;
         }
       }
+    }
+    // MODIFIED (Steve): /joint_states is shared with the UR arm (joint_state_broadcaster) and
+    // the pan-tilt. Their messages carry no wheel joints and other time stamps; integrating
+    // odometry on them gave dt <= 0 ("invalid joint state delta time") and skipped steps.
+    if (num_wheel_joints == 0) {
+      return;
     }
 
     // compute velocities
@@ -509,10 +518,15 @@ int main(int argc, char ** argv)
   auto nh = std::make_shared<NeoOmniDriveNode>();
   double control_rate = nh->get_control_rate();   // [1/s]
   rclcpp::Rate loop_rate(control_rate);
+  // MODIFIED (Steve): spin_some took one message per subscription and cycle; /joint_states
+  // (arm 500 Hz + wheels 100 Hz + pan-tilt) then backed up and odometry ran at ~13 Hz with
+  // gaps > 0.25 s. spin_all drains the queues (bounded so the control step keeps its rate).
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(nh);
 
   try {
     while (rclcpp::ok()) {
-      rclcpp::spin_some(nh);
+      executor.spin_all(std::chrono::milliseconds(5));
       nh->control_step();
       loop_rate.sleep();
     }
