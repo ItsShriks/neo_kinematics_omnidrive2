@@ -318,8 +318,39 @@ public:
       check_motor_timeout(wheel.steer, now);
     }
 
+    // MODIFIED (Steve): detect drives that stopped answering on CAN (no PDO from a motor). They
+    // otherwise stay "operational" while commands go nowhere; with ONE silent motor no joint
+    // states / odometry are published at all. Seen on the robot minutes after homing (all or 7 of
+    // 8 drives silent). Detection only: after a power loss the casters must be homed again.
+    {
+      std::string silent_names;
+      double silent_max = 0.0;
+      for (const auto & wheel : m_wheels) {
+        for (const auto * mt : {&wheel.drive, &wheel.steer}) {
+          if (mt->update_recv_time.nanoseconds() <= 0) {continue;}
+          const double dt = (now - mt->update_recv_time).seconds();
+          if (dt > m_silence_timeout) {
+            silent_names += (silent_names.empty() ? "" : ", ") + mt->joint_name;
+            silent_max = std::max(silent_max, dt);
+          }
+        }
+      }
+      if (is_all_homed && !silent_names.empty()) {
+        if (!is_drives_silent) {
+          RCLCPP_ERROR_STREAM(this->get_logger(), "No CAN replies for up to " << silent_max <<
+            " s from: " << silent_names << " (drive power / CAN connection?) -> motion stopped, no "
+            "joint states / odometry. Check the drives, then restart the bringup (re-homing).");
+          is_drives_silent = true;
+        }
+      } else if (is_drives_silent && silent_names.empty()) {
+        RCLCPP_WARN_STREAM(this->get_logger(), "All drives answer on CAN again — restart the bringup "
+          "before driving (steering may need re-homing)");
+        is_drives_silent = false;
+      }
+    }
+
     // check if we should stop motion
-    if (!all_motors_operational()) {
+    if (!all_motors_operational() || is_drives_silent) {
       stop_motion();
     }
 
@@ -380,7 +411,7 @@ public:
     }
 
     // steering and motion control
-    if (is_all_homed && all_motors_operational()) {
+    if (is_all_homed && all_motors_operational() && !is_drives_silent) {
       // check for input timeout
       if (((now - m_last_trajectory_time).nanoseconds() * 1.0 / 1000000000.0) >
         m_trajectory_timeout)
@@ -1563,6 +1594,8 @@ private:
   bool is_motor_reset = true;
   rclcpp::Time m_last_stop_time;      // last EM stop / scanner stop message
   double m_reactivate_delay = 1.0;    // s  clear this long before the motors are reactivated
+  double m_silence_timeout = 0.5;     // s  no CAN reply from any drive -> "drives silent"
+  bool is_drives_silent = false;
   bool is_trajectory_timeout = false;
   bool is_stopped = true;
 
