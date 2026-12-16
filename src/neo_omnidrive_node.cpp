@@ -203,8 +203,9 @@ public:
       {
         RCLCPP_WARN(this->get_logger(), "cmd_vel input timeout! Stopping now.");
       }
-      // reset values to zero
-      // m_last_cmd_vel = geometry_msgs::msg::Twist();
+      // MODIFIED (Steve): reset to zero — this line was commented out, so when the cmd_vel
+      // publisher died (teleop / WBC crash, Wi-Fi) the base kept driving with its last command.
+      m_last_cmd_vel = geometry_msgs::msg::Twist();
       is_cmd_timeout = true;
     } else {
       is_cmd_timeout = false;

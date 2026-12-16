@@ -40,6 +40,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <deque>
 #include <queue>
 #include <thread>
 #include <mutex>
@@ -77,6 +78,10 @@ public:
     this->declare_parameter<bool>("auto_home", false);
     this->declare_parameter<bool>("measure_torque", false);
     this->declare_parameter<int>("homeing_button", 0);
+    // MODIFIED (Steve): see update() — automatic reactivation after a motor-power dip
+    this->declare_parameter<double>("failure_recover_delay", 2.0);
+    this->declare_parameter<int>("failure_recover_max", 3);
+    this->declare_parameter<double>("failure_recover_window", 60.0);
 
     if (!this->get_parameter("control_rate", m_control_rate)) {
       throw std::logic_error("missing control_rate param");
@@ -102,6 +107,9 @@ public:
     this->get_parameter_or("auto_home", m_auto_home, true);
     this->get_parameter_or("measure_torque", m_measure_torque, false);
     this->get_parameter_or("homeing_button", m_homeing_button, 0);
+    this->get_parameter_or("failure_recover_delay", m_failure_recover_delay, 2.0);
+    this->get_parameter_or("failure_recover_max", m_failure_recover_max, 3);
+    this->get_parameter_or("failure_recover_window", m_failure_recover_window, 60.0);
 
     if (m_motor_group_id >= 0) {
       RCLCPP_INFO_STREAM(this->get_logger(), "Using motor group id: " << m_motor_group_id);
@@ -318,6 +326,8 @@ public:
       check_motor_timeout(wheel.steer, now);
     }
 
+    check_failure_recovery(now);
+
     // MODIFIED (Steve): detect drives that stopped answering on CAN (no PDO from a motor). They
     // otherwise stay "operational" while commands go nowhere; with ONE silent motor no joint
     // states / odometry are published at all. Seen on the robot minutes after homing (all or 7 of
@@ -419,7 +429,13 @@ public:
         if (!is_trajectory_timeout &&
           !((m_last_trajectory_time.nanoseconds() * 1.0 / 1000000000.0) == 0.0))
         {
-          RCLCPP_WARN_STREAM(this->get_logger(), "joint_trajectory input timeout! Stopping now.");
+          // MODIFIED (Steve): say where the gap came from (stop-and-go while driving, 2026-12-16):
+          // a large latency = the message was sent late/delivered late, a long loop = this node
+          RCLCPP_WARN_STREAM(this->get_logger(), "joint_trajectory input timeout! Stopping now. "
+            "(last trajectory " << static_cast<int>((now - m_last_trajectory_time).seconds() * 1000) <<
+            " ms ago, its delivery latency " << static_cast<int>(m_last_trajectory_latency * 1000) <<
+            " ms, longest control loop in the last 2-4 s " << static_cast<int>(m_max_loop_time * 1000) <<
+            " ms)");
         }
         is_trajectory_timeout = true;
       } else {
@@ -619,6 +635,20 @@ private:
   {
     std::lock_guard<std::mutex> lock(m_node_mutex);
 
+    // MODIFIED (Steve): remember when the base was last told to move (any wheel velocity), also
+    // while the drives are off: the automatic reactivation in update() waits for a zero command
+    const auto t_recv = rclcpp::Clock().now();
+    for (const auto & pt : joint_trajectory->points) {
+      for (const double v : pt.velocities) {
+        if (std::abs(v) > 1e-6) {
+          m_last_nonzero_cmd_time = t_recv;
+        }
+      }
+    }
+    // stamp of this message vs now: delivery latency, logged with a timeout (stop-and-go debug)
+    m_last_trajectory_latency = (t_recv - rclcpp::Time(joint_trajectory->header.stamp,
+      t_recv.get_clock_type())).seconds();
+
     // check if we are ready for normal operation
     if (!is_all_homed || is_steer_reset_active) {
       return;
@@ -683,6 +713,8 @@ private:
     const auto now = rclcpp::Clock().now();
     const bool stop = state->emergency_state != neo_msgs2::msg::EmergencyStopState::EMFREE ||
       state->scanner_stop;
+    m_last_em_msg_time = now;
+    m_em_clear = !stop;
     if (stop) {
       if (!is_em_stop) {
         RCLCPP_WARN_STREAM(this->get_logger(), "Stop: emergency_state " << state->emergency_state <<
@@ -694,21 +726,83 @@ private:
     }
 
     if (is_em_stop && (now - m_last_stop_time).seconds() >= m_reactivate_delay) {
-      RCLCPP_INFO_STREAM(this->get_logger(), "Reactivating motors ...");
-
-      // reset states
-      for (auto & wheel : m_wheels) {
-        wheel.drive.state = ST_PRE_INITIALIZED;
-        wheel.steer.state = ST_PRE_INITIALIZED;
-      }
-      is_motor_reset = true;
-
-      all_motors_on();      // re-activate the motors
-
-      request_status_all();   // request new status
-
+      reactivate_motors();
       is_em_stop = false;
     }
+  }
+
+  void reactivate_motors()
+  {
+    RCLCPP_INFO_STREAM(this->get_logger(), "Reactivating motors ...");
+
+    // reset states
+    for (auto & wheel : m_wheels) {
+      wheel.drive.state = ST_PRE_INITIALIZED;
+      wheel.steer.state = ST_PRE_INITIALIZED;
+    }
+    is_motor_reset = true;
+
+    all_motors_on();      // re-activate the motors
+
+    request_status_all();   // request new status
+  }
+
+  /*
+   * MODIFIED (Steve): drives latched in a failure ("drive error under voltage" / "failure latched")
+   * while NO EM stop or scanner stop was reported. The motor power dipped (relay, contact, battery)
+   * without the relayboard seeing it, so emergency_stop_callback never reactivated the motors and
+   * the base stayed dead until the bringup was restarted (2026-12-16 13:59:40, and earlier).
+   * Reactivate like after an EM stop once: the EM state has been clear for the whole delay, the
+   * failure has lasted failure_recover_delay, and the base has been commanded zero velocity for
+   * that long (the base never starts moving by itself). At most failure_recover_max times per
+   * failure_recover_window, then it stays off (log says to check the power and restart).
+   */
+  void check_failure_recovery(const rclcpp::Time & now)
+  {
+    bool any_failure = false;
+    for (const auto & wheel : m_wheels) {
+      any_failure |= wheel.drive.state == ST_MOTOR_FAILURE || wheel.steer.state == ST_MOTOR_FAILURE;
+    }
+    if (!any_failure || is_em_stop || !is_all_homed || is_homing_active) {
+      m_failure_since = rclcpp::Time(0, 0, now.get_clock_type());
+      return;
+    }
+    if (m_failure_since.nanoseconds() == 0) {
+      m_failure_since = now;
+      return;
+    }
+    const bool em_ok = m_em_clear && m_last_em_msg_time.nanoseconds() > 0 &&
+      (now - m_last_em_msg_time).seconds() < 0.5 &&
+      (m_last_stop_time.nanoseconds() == 0 ||
+      (now - m_last_stop_time).seconds() >= m_failure_recover_delay);
+    const bool cmd_zero = m_last_nonzero_cmd_time.nanoseconds() == 0 ||
+      (now - m_last_nonzero_cmd_time).seconds() >= m_failure_recover_delay;
+    if (!em_ok || !cmd_zero || (now - m_failure_since).seconds() < m_failure_recover_delay) {
+      return;
+    }
+    while (!m_recover_times.empty() &&
+      (now - m_recover_times.front()).seconds() > m_failure_recover_window)
+    {
+      m_recover_times.pop_front();
+    }
+    if (static_cast<int>(m_recover_times.size()) >= m_failure_recover_max) {
+      if (!is_recover_exhausted) {
+        RCLCPP_ERROR_STREAM(this->get_logger(), "Drives failed again after " <<
+          m_recover_times.size() << " automatic reactivations within " << m_failure_recover_window <<
+          " s: giving up. Check the motor power (battery, relay, connectors), then restart the "
+          "bringup.");
+        is_recover_exhausted = true;
+      }
+      return;
+    }
+    is_recover_exhausted = false;
+    RCLCPP_WARN_STREAM(this->get_logger(), "Drives in failure for " <<
+      (now - m_failure_since).seconds() << " s with no EM / scanner stop reported (motor power "
+      "dip?) -> automatic reactivation " << (m_recover_times.size() + 1) << "/" <<
+      m_failure_recover_max);
+    m_recover_times.push_back(now);
+    m_failure_since = rclcpp::Time(0, 0, now.get_clock_type());
+    reactivate_motors();
   }
 
   void joy_callback(const sensor_msgs::msg::Joy::SharedPtr joy)
@@ -1599,6 +1693,24 @@ private:
   bool is_trajectory_timeout = false;
   bool is_stopped = true;
 
+  // automatic reactivation after a failure without an EM stop (check_failure_recovery)
+  double m_failure_recover_delay = 2.0;
+  int m_failure_recover_max = 3;
+  double m_failure_recover_window = 60.0;
+  bool m_em_clear = false;
+  bool is_recover_exhausted = false;
+  rclcpp::Time m_last_em_msg_time;
+  rclcpp::Time m_failure_since;
+  rclcpp::Time m_last_nonzero_cmd_time;
+  std::deque<rclcpp::Time> m_recover_times;
+
+public:
+  // timing diagnostics (written by main loop, read in update())
+  double m_last_trajectory_latency = 0.0;
+  double m_max_loop_time = 0.0;
+
+private:
+
   uint64_t m_sync_counter = 0;
   rclcpp::Time m_last_sync_time;
   rclcpp::Time m_last_update_time;
@@ -1634,14 +1746,30 @@ int main(int argc, char ** argv)
     loop_rate.sleep();
   }
 
+  // MODIFIED (Steve): spin_some -> executor spin_all (drains every queued message, bounded so the
+  // control loop keeps its rate), as in neo_omnidrive_node. Loop times are tracked for the
+  // trajectory-timeout warning (longest loop over the last 2 s).
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(nh);
+  auto window_start = std::chrono::steady_clock::now();
+  double window_max = 0.0, prev_window_max = 0.0;
   while (rclcpp::ok()) {
-    rclcpp::spin_some(nh);
+    const auto t0 = std::chrono::steady_clock::now();
+    executor.spin_all(std::chrono::milliseconds(5));
     try {
       nh->update();
     } catch (std::exception & ex) {
       if (rclcpp::ok()) {
         RCLCPP_ERROR_STREAM(nh->get_logger(), "NeoSocketCanNode: " << ex.what());
       }
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    window_max = std::max(window_max, std::chrono::duration<double>(t1 - t0).count());
+    nh->m_max_loop_time = std::max(prev_window_max, window_max);  // over the last 2-4 s
+    if (t1 - window_start > std::chrono::seconds(2)) {
+      prev_window_max = window_max;
+      window_max = 0.0;
+      window_start = t1;
     }
     loop_rate.sleep();
   }
