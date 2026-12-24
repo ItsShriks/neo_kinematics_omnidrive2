@@ -32,6 +32,7 @@
  *  POSSIBILITY OF SUCH DAMAGE.
  *********************************************************************/
 
+#include "../include/JoyButtonGuard.h"
 #include <angles/angles.h>
 #include <linux/can.h>
 #include <linux/can/raw.h>
@@ -809,10 +810,9 @@ private:
   {
     std::lock_guard<std::mutex> lock(m_node_mutex);
 
-    if (m_homeing_button >= 0 && static_cast<int>(joy->buttons.size()) > m_homeing_button) {
-      if (joy->buttons[m_homeing_button]) {
-        start_homing();
-      }
+    // MODIFIED (Steve): ignored while Start is held (Start + colour button = grasp runs, JoyButtonGuard.h)
+    if (m_homeing_guard.pressed(joy->buttons, joy->axes.size(), m_homeing_button)) {
+      start_homing();
     }
   }
 
@@ -1679,6 +1679,7 @@ private:
   bool m_auto_home = false;
   bool m_measure_torque = false;
   int m_homeing_button = -1;
+  JoyButtonGuard m_homeing_guard;
 
   volatile bool do_run = true;
   bool is_homing_active = false;

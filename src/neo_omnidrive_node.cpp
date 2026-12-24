@@ -38,6 +38,7 @@
 #include <string>
 #include <neo_srvs2/srv/reset_omni_wheels.hpp>
 
+#include "../include/JoyButtonGuard.h"
 #include "../include/OmniKinematics.h"
 #include "../include/VelocitySolver.h"
 
@@ -405,21 +406,18 @@ private:
   {
     std::lock_guard<std::mutex> lock(m_node_mutex);
 
-    if (m_homeing_button >= 0 && static_cast<int>(joy->buttons.size()) > m_homeing_button) {
-      if (joy->buttons[m_homeing_button]) {
-        ::usleep(500 * 1000);         // wait for homeing to start before sending new commands
-        m_kinematics->initialize(m_wheels);   // reset stop position to home
-        if (m_reset_odom) {
-          m_curr_odom_x = std::numeric_limits<double>::min();
-          m_curr_odom_y = std::numeric_limits<double>::min();
-          m_curr_odom_yaw = std::numeric_limits<double>::min();
-        }
+    // MODIFIED (Steve): ignored while Start is held (Start + colour button = grasp runs, JoyButtonGuard.h)
+    if (m_homeing_guard.pressed(joy->buttons, joy->axes.size(), m_homeing_button)) {
+      ::usleep(500 * 1000);         // wait for homeing to start before sending new commands
+      m_kinematics->initialize(m_wheels);   // reset stop position to home
+      if (m_reset_odom) {
+        m_curr_odom_x = std::numeric_limits<double>::min();
+        m_curr_odom_y = std::numeric_limits<double>::min();
+        m_curr_odom_yaw = std::numeric_limits<double>::min();
       }
     }
-    if (m_steer_reset_button >= 0 && static_cast<int>(joy->buttons.size()) > m_steer_reset_button) {
-      if (joy->buttons[m_steer_reset_button]) {
-        m_kinematics->initialize(m_wheels);   // reset stop position to home
-      }
+    if (m_steer_reset_guard.pressed(joy->buttons, joy->axes.size(), m_steer_reset_button)) {
+      m_kinematics->initialize(m_wheels);   // reset stop position to home
     }
   }
 
@@ -488,7 +486,9 @@ private:
   bool m_broadcast_tf = false;
   int m_num_wheels = 0;
   int m_homeing_button = -1;
+  JoyButtonGuard m_homeing_guard;
   int m_steer_reset_button = -1;
+  JoyButtonGuard m_steer_reset_guard;
   double m_wheel_radius = 0;
   double m_wheel_lever_arm = 0;
   double m_cmd_timeout = 0;
