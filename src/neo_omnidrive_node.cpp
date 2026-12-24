@@ -406,7 +406,7 @@ private:
   {
     std::lock_guard<std::mutex> lock(m_node_mutex);
 
-    // MODIFIED (Steve): ignored while Start is held (Start + colour button = grasp runs, JoyButtonGuard.h)
+    // MODIFIED (Steve): only held alone for 2 s, never with Start (Start + colour button = grasp runs, JoyButtonGuard.h)
     if (m_homeing_guard.pressed(joy->buttons, joy->axes.size(), m_homeing_button)) {
       ::usleep(500 * 1000);         // wait for homeing to start before sending new commands
       m_kinematics->initialize(m_wheels);   // reset stop position to home
